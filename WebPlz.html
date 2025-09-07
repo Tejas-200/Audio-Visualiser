@@ -1,0 +1,301 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Audio Visualizer — Upload-friendly, scroll-to-zoom, pauseable</title>
+  <style>
+    :root {
+      --bg: #0f1115;
+      --panel: #161a22;
+      --muted: #8a93a6;
+      --fg: #e5e7eb;
+      --accent: #6ea8fe;
+      --accent-2: #8b5cf6;
+      --danger: #ef4444;
+    }
+    html, body {
+      margin: 0; height: 100%; background: var(--bg); color: var(--fg);
+      font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, 'Apple Color Emoji', 'Segoe UI Emoji';
+    }
+    .wrap { display: grid; grid-template-rows: auto 1fr auto; min-height: 100%; }
+    header, footer { padding: 12px 16px; background: var(--panel); border-bottom: 1px solid #222735; }
+    header h1 { font-size: 16px; margin: 0; font-weight: 600; letter-spacing: .2px; }
+    .controls { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+    .controls > * { background: #1b2030; color: var(--fg); border: 1px solid #2a3144; border-radius: 10px; padding: 8px 12px; font-size: 14px; }
+    .controls .btn { cursor: pointer; user-select: none; }
+    .controls .btn[aria-pressed="true"] { outline: 2px solid var(--accent); }
+    .controls input[type="range"] { width: 160px; }
+    #canvasWrap { position: relative; background: radial-gradient(1200px 800px at 50% 50%, #121723, #0f1115); }
+    canvas { display: block; width: 100%; height: 60vh; }
+    .hint { position: absolute; right: 12px; bottom: 10px; color: var(--muted); font-size: 12px; background: rgba(0,0,0,.35); border: 1px solid #2a3144; padding: 6px 8px; border-radius: 8px; }
+    .pill { display:inline-block; padding:2px 6px; background:#21283a; border:1px solid #2a3144; border-radius:999px; font-size:11px; color:var(--muted) }
+    .statbar { display:flex; gap:8px; align-items:center; color:var(--muted); font-size:13px }
+    .badge { padding: 4px 8px; border-radius: 8px; background: #1a2133; border: 1px solid #2a3144; }
+    .grow { flex: 1 1 auto }
+    a { color: var(--accent); text-decoration: none }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <h1>Audio Visualizer</h1>
+    </header>
+
+    <section style="padding:12px 16px; border-bottom:1px solid #222735; background:#0f121a">
+      <div class="controls">
+        <input id="file" type="file" accept="audio/*" />
+        <button id="btnPlay" class="btn">▶ Play</button>
+        <button id="btnPauseViz" class="btn" aria-pressed="false">⏸ Pause Viz</button>
+        <label class="badge">Type
+          <select id="vizType" style="background:transparent; border:0; color:var(--fg);">
+            <option value="bars">Frequency Bars</option>
+            <option value="wave">Waveform</option>
+          </select>
+        </label>
+        <span class="statbar">
+          <span class="badge">x-scale: <span id="xScaleOut">1.00</span></span>
+          <input id="xRange" type="range" min="0.25" max="4" step="0.01" value="1"/>
+          <span class="badge">y-scale: <span id="yScaleOut">1.00</span></span>
+          <input id="yRange" type="range" min="0.25" max="6" step="0.01" value="1"/>
+          <button id="btnReset" class="btn">Reset</button>
+        </span>
+        <span class="grow"></span>
+        <span class="pill">Scroll = X zoom • Shift+Scroll = Y zoom</span>
+      </div>
+    </section>
+
+    <div id="canvasWrap">
+      <canvas id="c"></canvas>
+      <div class="hint">Use <b>Scroll</b> to zoom X, <b>Shift+Scroll</b> to zoom Y. Click or Play to unlock audio. Drop a file anywhere.</div>
+    </div>
+
+    <footer>
+      <div class="statbar">
+        <span>Source: <span id="srcLabel" class="badge">None</span></span>
+        <span class="grow"></span>
+        <span>⚠ If scrolling shifts the page, the visualiser didn't capture the event — click the canvas once. We use <code>passive:false</code> + <code>preventDefault()</code>.</span>
+      </div>
+    </footer>
+  </div>
+
+  <audio id="player" crossorigin="anonymous" preload="auto" style="display:none"></audio>
+
+  <script>
+  (function(){
+    const canvas = document.getElementById('c');
+    const ctx2d = canvas.getContext('2d', { alpha: false });
+    const player = document.getElementById('player');
+
+    // Controls
+    const btnPlay = document.getElementById('btnPlay');
+    const btnPauseViz = document.getElementById('btnPauseViz');
+    const vizTypeSel = document.getElementById('vizType');
+    const fileInput = document.getElementById('file');
+    const xRange = document.getElementById('xRange');
+    const yRange = document.getElementById('yRange');
+    const xOut = document.getElementById('xScaleOut');
+    const yOut = document.getElementById('yScaleOut');
+    const srcLabel = document.getElementById('srcLabel');
+
+    let audioCtx;
+    let analyser;
+    let sourceNode; // MediaElementSourceNode (recreated per file)
+    let rafId = null;
+    let vizPaused = false;
+    let objURL = null; // for revoking when selecting multiple files
+
+    // Scales
+    let xScale = 1.0; // horizontal zoom
+    let yScale = 1.0; // vertical amplitude scale
+
+    function fitCanvas(){
+      const dpr = Math.max(1, Math.min(2, window.devicePixelRatio || 1));
+      canvas.width = Math.floor(canvas.clientWidth * dpr);
+      canvas.height = Math.floor(canvas.clientHeight * dpr);
+      ctx2d.setTransform(dpr, 0, 0, dpr, 0, 0); // draw in CSS pixels
+    }
+    window.addEventListener('resize', fitCanvas);
+    fitCanvas();
+
+    function ensureAudio() {
+      if (!audioCtx) {
+        audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        analyser = audioCtx.createAnalyser();
+        analyser.fftSize = 2048; // good default for both modes
+        analyser.smoothingTimeConstant = 0.85;
+      }
+      // Some browsers need a user gesture to resume
+      if (audioCtx.state === 'suspended') {
+        audioCtx.resume();
+      }
+    }
+
+    function connectSourceToAnalyser() {
+      if (sourceNode) {
+        try { sourceNode.disconnect(); } catch(e) {}
+      }
+      sourceNode = audioCtx.createMediaElementSource(player);
+      sourceNode.connect(analyser);
+      analyser.connect(audioCtx.destination); // so we can hear it
+    }
+
+    function loadFile(file) {
+      ensureAudio();
+      // revoke old URL if any
+      if (objURL) {
+        URL.revokeObjectURL(objURL);
+        objURL = null;
+      }
+      objURL = URL.createObjectURL(file);
+      player.src = objURL;
+      player.load();
+      connectSourceToAnalyser();
+      srcLabel.textContent = file.name;
+      btnPlay.textContent = '▶ Play';
+    }
+
+    fileInput.addEventListener('change', (e)=>{
+      const f = e.target.files?.[0];
+      if (f) loadFile(f);
+    });
+
+    // Drag & drop
+    window.addEventListener('dragover', (e)=>{ e.preventDefault(); });
+    window.addEventListener('drop', (e)=>{
+      e.preventDefault();
+      const f = e.dataTransfer?.files?.[0];
+      if (f) loadFile(f);
+    });
+
+    // Scroll-to-zoom (X) and Shift+Scroll (Y)
+    canvas.addEventListener('wheel', (e)=>{
+      e.preventDefault(); // IMPORTANT so the page doesn't scroll
+      const delta = Math.sign(e.deltaY); // 1 or -1
+      const factor = e.ctrlKey ? 1.10 : 1.06; // allow finer ctrl-zoom
+      const apply = (v, upLimit) => delta > 0 ? v / factor : Math.min(v * factor, upLimit);
+      if (e.shiftKey) {
+        yScale = clamp(apply(yScale, 6), 0.25, 6);
+        yRange.value = yScale.toFixed(2);
+        yOut.textContent = yScale.toFixed(2);
+      } else {
+        xScale = clamp(apply(xScale, 4), 0.25, 4);
+        xRange.value = xScale.toFixed(2);
+        xOut.textContent = xScale.toFixed(2);
+      }
+    }, { passive: false }); // passive:false so preventDefault works on Chrome
+
+    xRange.addEventListener('input', ()=>{ xScale = parseFloat(xRange.value); xOut.textContent = xScale.toFixed(2); });
+    yRange.addEventListener('input', ()=>{ yScale = parseFloat(yRange.value); yOut.textContent = yScale.toFixed(2); });
+
+    document.getElementById('btnReset').addEventListener('click', ()=>{
+      xScale = 1; yScale = 1; xRange.value = '1'; yRange.value = '1'; xOut.textContent='1.00'; yOut.textContent='1.00';
+    });
+
+    // Play / Pause audio
+    btnPlay.addEventListener('click', async ()=>{
+      ensureAudio();
+      if (player.paused) {
+        try { await player.play(); } catch(err) { console.warn('Play failed', err); }
+        btnPlay.textContent = '⏸ Pause';
+        if (vizPaused) toggleVizPause(false); // keep viz in sync if desired
+      } else {
+        player.pause();
+        btnPlay.textContent = '▶ Play';
+      }
+    });
+
+    // Pause/Resume visualizer (does not affect audio element)
+    btnPauseViz.addEventListener('click', ()=>{
+      toggleVizPause(!vizPaused);
+    });
+
+    function toggleVizPause(state){
+      vizPaused = state;
+      btnPauseViz.setAttribute('aria-pressed', vizPaused ? 'true' : 'false');
+      btnPauseViz.textContent = vizPaused ? '▶ Resume Viz' : '⏸ Pause Viz';
+      if (!vizPaused) {
+        scheduleFrame();
+      }
+    }
+
+    // Unlock audio on first interaction (for autoplay policies)
+    ['click','keydown','touchstart'].forEach(evt=>{
+      window.addEventListener(evt, ()=>{
+        if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume();
+      }, { once: false });
+    });
+
+    // Rendering
+    const bg = '#0f1115';
+
+    function draw() {
+      const w = canvas.clientWidth;
+      const h = canvas.clientHeight;
+
+      // clear
+      ctx2d.fillStyle = bg;
+      ctx2d.fillRect(0, 0, w, h);
+
+      if (!analyser) return;
+
+      if (vizTypeSel.value === 'bars') {
+        const bufferLength = analyser.frequencyBinCount;
+        const data = new Uint8Array(bufferLength);
+        analyser.getByteFrequencyData(data);
+        const barCount = Math.floor(bufferLength / xScale);
+        const barWidth = (w / barCount);
+        for (let i = 0; i < barCount; i++) {
+          const v = data[i] / 255; // 0..1
+          const y = v * h * 0.95 * yScale;
+          ctx2d.fillStyle = `hsl(${200 + i*0.1}, 80%, ${30 + v*40}%)`;
+          ctx2d.fillRect(i * barWidth, h - y, Math.max(1, barWidth - 1), y);
+        }
+      } else {
+        const bufferLength = analyser.fftSize;
+        const data = new Uint8Array(bufferLength);
+        analyser.getByteTimeDomainData(data);
+        ctx2d.lineWidth = 2;
+        ctx2d.strokeStyle = '#8ab4ff';
+        ctx2d.beginPath();
+        const step = Math.max(1, Math.floor((data.length / w) * xScale));
+        for (let i = 0, x = 0; i < data.length; i += step, x++) {
+          const v = (data[i] - 128) / 128; // -1..1
+          const y = h/2 + v * (h/2 - 10) * yScale;
+          if (x === 0) ctx2d.moveTo(0, y); else ctx2d.lineTo(x, y);
+        }
+        ctx2d.stroke();
+      }
+    }
+
+    function scheduleFrame(){
+      if (rafId != null) cancelAnimationFrame(rafId);
+      const loop = () => {
+        if (!vizPaused) {
+          draw();
+          rafId = requestAnimationFrame(loop);
+        }
+      };
+      rafId = requestAnimationFrame(loop);
+    }
+
+    // Start the viz loop immediately (even without audio) so scaling UI is responsive
+    scheduleFrame();
+
+    // Keep labels updated on load
+    xOut.textContent = xScale.toFixed(2);
+    yOut.textContent = yScale.toFixed(2);
+
+    // When a new source starts playing, (re)connect to analyser (fixes uploaded-audio issues)
+    player.addEventListener('play', ()=>{
+      ensureAudio();
+      // Reconnect every time we play to avoid "source already connected" edge cases
+      try { connectSourceToAnalyser(); } catch(e) { console.debug(e); }
+    });
+
+    // Utility
+    function clamp(v, lo, hi){ return Math.max(lo, Math.min(hi, v)); }
+  })();
+  </script>
+</body>
+</html>
